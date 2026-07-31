@@ -1,0 +1,39 @@
+{
+  "actions": {
+    "agent-task": {
+      "type": "workspaceCommand",
+      "title": "Agent Task",
+      "commandName": "Agent Task Bootstrap",
+      "icon": {
+        "type": "symbol",
+        "name": "folder.badge.plus"
+      }
+    }
+  },
+  "commands": [
+    {
+      "name": "Agent Task Bootstrap",
+      "description": "Create a Jira worktree and open a Claude workspace",
+      "workspace": {
+        "name": "New Agent Task",
+        "layout": {
+          "pane": {
+            "surfaces": [
+              {
+                "type": "terminal",
+                "name": "Create",
+                "command": "__LAUNCHER__ bootstrap",
+                "focus": true
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "ui": {
+    "newWorkspace": {
+      "action": "agent-task"
+    }
+  }
+}

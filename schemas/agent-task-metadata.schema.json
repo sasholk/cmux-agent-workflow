@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "branchType": {
+      "type": "string",
+      "enum": ["feat", "fix", "chore"]
+    },
+    "slug": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9]+-[0-9]+-[A-Za-z0-9][A-Za-z0-9._-]*$",
+      "maxLength": 80
+    },
+    "workspaceName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    }
+  },
+  "required": ["branchType", "slug", "workspaceName"]
+}

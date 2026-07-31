@@ -1,0 +1,165 @@
+#!/bin/bash
+
+set -euo pipefail
+
+input="${1:-}"
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+schema_path="$(dirname "$script_dir")/schemas/agent-task-metadata.schema.json"
+
+fail() {
+  printf 'Error: %s\n' "$1" >&2
+  exit 1
+}
+
+extract_key() {
+  local normalized
+  normalized="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')"
+  printf '%s\n' "$normalized" | grep -Eo '[A-Z][A-Z0-9]+-[0-9]+' | head -n 1
+}
+
+fallback_branch_type() {
+  local issue_type
+  issue_type="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "$issue_type" in
+    *bug*|*defect*) printf 'fix\n' ;;
+    task|story|epic|feature) printf 'feat\n' ;;
+    *) printf 'chore\n' ;;
+  esac
+}
+
+fallback_slug() {
+  local key="$1"
+  local summary="$2"
+  local words
+  local slug
+
+  words="$(printf '%s' "$summary" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
+  [ -n "$words" ] || words="task"
+  slug="$(printf '%s-%s' "$key" "$words" | cut -c1-80 | sed -E 's/[-._]+$//')"
+  printf '%s\n' "$slug"
+}
+
+truncate_workspace_name() {
+  awk '{ print substr($0, 1, 80) }'
+}
+
+normalize_workspace_name() {
+  local key="$1"
+  local workspace_name="$2"
+  local summary="$3"
+  local title
+
+  title="${workspace_name#"$key"}"
+  title="$(printf '%s' "$title" | sed -E 's/^[[:space:]·:—-]+//')"
+  [ -n "$title" ] || title="$summary"
+  printf '%s · %s\n' "$key" "$title" | truncate_workspace_name
+}
+
+valid_model_metadata() {
+  local json="$1"
+  local key="$2"
+
+  # Empty input must be rejected explicitly: `jq -e` exits 0 on empty stdin in
+  # some jq builds, which would let blank metadata through to the launcher.
+  [ -n "${json//[[:space:]]/}" ] || return 1
+
+  jq -e --arg key "$key" '
+    (type == "object") and
+    ((keys | sort) == (["branchType", "slug", "workspaceName"] | sort)) and
+    (.branchType == "feat" or .branchType == "fix" or .branchType == "chore") and
+    (.slug | type == "string") and
+    (.slug | startswith($key + "-")) and
+    (.slug | test("^[A-Z][A-Z0-9]+-[0-9]+-[A-Za-z0-9][A-Za-z0-9._-]*$")) and
+    (.slug | length <= 80) and
+    (.workspaceName | type == "string") and
+    (.workspaceName | startswith($key)) and
+    (.workspaceName | length >= 1 and length <= 80)
+  ' <<<"$json" >/dev/null 2>&1
+}
+
+generate_model_metadata() {
+  local minimal_jira="$1"
+  local temp_dir
+  local model_output
+  local result
+
+  if [ -n "${CMUX_AGENT_TASK_CODEX_OUTPUT:-}" ]; then
+    printf '%s\n' "$CMUX_AGENT_TASK_CODEX_OUTPUT"
+    return
+  fi
+
+  [ "${CMUX_AGENT_TASK_DISABLE_MODEL:-0}" != "1" ] || return 1
+  command -v codex >/dev/null 2>&1 || return 1
+
+  temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cmux-agent-metadata.XXXXXX")"
+  model_output="$temp_dir/metadata.json"
+
+  if printf '%s\n' "$minimal_jira" | codex exec \
+    --ephemeral \
+    --skip-git-repo-check \
+    --sandbox read-only \
+    --model gpt-5.6-luna \
+    --config 'model_reasoning_effort="low"' \
+    --cd "$temp_dir" \
+    --output-schema "$schema_path" \
+    --output-last-message "$model_output" \
+    'Generate naming metadata only from the Jira JSON on stdin. Preserve the uppercase Jira key at the start of slug. Use feat for product work, fix for defects, and chore for maintenance. Use concise ASCII kebab-case for slug and a concise human-readable workspaceName beginning with the Jira key. Return only the schema object.' \
+    >/dev/null 2>"$temp_dir/codex.stderr"; then
+    result="$(cat "$model_output")"
+    rm -rf "$temp_dir"
+    printf '%s\n' "$result"
+    return
+  fi
+
+  printf 'Warning: Luna metadata generation failed; using deterministic fallback.\n' >&2
+  rm -rf "$temp_dir"
+  return 1
+}
+
+command -v jq >/dev/null 2>&1 || fail "jq is required"
+[ -f "$schema_path" ] || fail "Metadata schema is missing: $schema_path"
+
+key="$(extract_key "$input" || true)"
+[[ "$key" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]] || fail "Enter a Jira task URL or key"
+
+if [ -n "${CMUX_AGENT_TASK_JIRA_JSON:-}" ]; then
+  jira_json="$CMUX_AGENT_TASK_JIRA_JSON"
+else
+  command -v acli >/dev/null 2>&1 || fail "Atlassian CLI is missing. Install acli and run: acli jira auth login"
+  if ! jira_json="$(acli jira workitem view "$key" --fields key,summary,issuetype --json 2>&1)"; then
+    fail "Jira lookup failed. Run 'acli jira auth status' or 'acli jira auth login'. $jira_json"
+  fi
+fi
+
+actual_key="$(jq -er '.key' <<<"$jira_json" 2>/dev/null)" || fail "Jira response has no key"
+summary="$(jq -er '.fields.summary' <<<"$jira_json" 2>/dev/null)" || fail "Jira response has no summary"
+issue_type="$(jq -er '.fields.issuetype.name' <<<"$jira_json" 2>/dev/null)" || fail "Jira response has no issue type"
+actual_key="$(printf '%s' "$actual_key" | tr '[:lower:]' '[:upper:]')"
+[ "$actual_key" = "$key" ] || fail "Jira response key does not match $key"
+
+fallback_type="$(fallback_branch_type "$issue_type")"
+fallback_task_slug="$(fallback_slug "$key" "$summary")"
+fallback_workspace="$(printf '%s · %s\n' "$key" "$summary" | truncate_workspace_name)"
+minimal_jira="$(jq -cn --arg key "$key" --arg summary "$summary" --arg issueType "$issue_type" '{key: $key, summary: $summary, issueType: $issueType}')"
+
+model_metadata="$(generate_model_metadata "$minimal_jira" || true)"
+if valid_model_metadata "$model_metadata" "$key"; then
+  branch_type="$(jq -r '.branchType' <<<"$model_metadata")"
+  slug="$(jq -r '.slug' <<<"$model_metadata")"
+  workspace_name="$(normalize_workspace_name "$key" "$(jq -r '.workspaceName' <<<"$model_metadata")" "$summary")"
+else
+  branch_type="$fallback_type"
+  slug="$fallback_task_slug"
+  workspace_name="$fallback_workspace"
+fi
+
+jq -cn \
+  --arg key "$key" \
+  --arg summary "$summary" \
+  --arg issueType "$issue_type" \
+  --arg branchType "$branch_type" \
+  --arg slug "$slug" \
+  --arg workspaceName "$workspace_name" \
+  '{key: $key, summary: $summary, issueType: $issueType, branchType: $branchType, slug: $slug, workspaceName: $workspaceName}'

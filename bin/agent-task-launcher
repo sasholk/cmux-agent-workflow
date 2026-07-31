@@ -1,0 +1,318 @@
+#!/bin/bash
+
+set -euo pipefail
+
+mode="${1:-}"
+workspace_id="${CMUX_WORKSPACE_ID:-manual-$$}"
+state_dir="${TMPDIR:-/tmp}"
+state_file="${state_dir%/}/cmux-worktree-${workspace_id}.state"
+
+mkdir -p "$state_dir"
+
+publish_state() {
+  local status="$1"
+  local value="$2"
+  printf '%s\n%s\n' "$status" "$value" > "$state_file"
+}
+
+show_error() {
+  local message="$1"
+
+  [ "${CMUX_AGENT_TASK_NONINTERACTIVE:-0}" != "1" ] || return 0
+  osascript - "$message" <<'APPLESCRIPT' >/dev/null 2>&1 || true
+on run argv
+  tell application "System Events"
+    activate
+    display alert "Agent Task" message (item 1 of argv) as critical buttons {"OK"} default button "OK"
+  end tell
+end run
+APPLESCRIPT
+}
+
+fail_agent() {
+  local message="$1"
+  publish_state ERROR "$message"
+  show_error "$message"
+  printf 'Error: %s\n' "$message" >&2
+  cmux close-workspace --workspace "$workspace_id" >/dev/null 2>&1 || true
+  exit 1
+}
+
+cancel_workspace() {
+  publish_state ERROR "Cancelled"
+  cmux close-workspace --workspace "$workspace_id" >/dev/null 2>&1 || true
+  exit 0
+}
+
+prompt_task_input() {
+  if [ "${CMUX_AGENT_TASK_CANCEL:-0}" = "1" ]; then
+    return 1
+  fi
+
+  if [ -n "${CMUX_AGENT_TASK_INPUT:-}" ]; then
+    printf '%s\n' "$CMUX_AGENT_TASK_INPUT"
+    return
+  fi
+
+  osascript <<'APPLESCRIPT'
+tell application "System Events"
+  activate
+  display dialog "Paste a Jira task URL or key" default answer "" buttons {"Cancel", "Create"} default button "Create" cancel button "Cancel" with title "New Agent Task"
+  text returned of result
+end tell
+APPLESCRIPT
+}
+
+confirm_open_existing() {
+  local branch="$1"
+  local worktree_dir="$2"
+
+  if [ -n "${CMUX_AGENT_TASK_OPEN_EXISTING:-}" ]; then
+    [ "$CMUX_AGENT_TASK_OPEN_EXISTING" = "1" ]
+    return
+  fi
+
+  [ "${CMUX_AGENT_TASK_NONINTERACTIVE:-0}" != "1" ] || return 1
+
+  osascript - "$branch" "$worktree_dir" <<'APPLESCRIPT' >/dev/null
+on run argv
+  tell application "System Events"
+    activate
+    display dialog "This task already has a worktree." & return & return & "Branch: " & (item 1 of argv) & return & "Path: " & (item 2 of argv) buttons {"Cancel", "Open Existing"} default button "Open Existing" cancel button "Cancel" with title "Agent Task"
+  end tell
+end run
+APPLESCRIPT
+}
+
+create_workspace_layout() {
+  local launcher_path="$1"
+
+  jq -cn --arg launcher "$launcher_path" '{
+    direction: "horizontal",
+    split: 0.7,
+    children: [
+      {
+        pane: {
+          surfaces: [
+            {
+              type: "terminal",
+              name: "Claude",
+              command: ($launcher + " claude"),
+              focus: true
+            }
+          ]
+        }
+      },
+      {
+        direction: "vertical",
+        split: 0.5,
+        children: [
+          {
+            pane: {
+              surfaces: [
+                {
+                  type: "terminal",
+                  name: "Run",
+                  command: ($launcher + " run-current")
+                }
+              ]
+            }
+          },
+          {
+            pane: {
+              surfaces: [
+                {
+                  type: "terminal",
+                  name: "Git",
+                  command: ($launcher + " git-current")
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }'
+}
+
+start_bootstrap() {
+  local repo_root
+  local base_branch
+  local worktrees_dir
+  local task_input
+  local metadata_json
+  local metadata_helper
+  local slug
+  local branch_type
+  local workspace_name
+  local branch
+  local worktree_dir
+  local common_dir
+  local add_output
+  local layout_json
+  local launcher_path
+  local existing_branch
+  local existing_root
+  local expected_root
+  local branch_exists=0
+  local directory_exists=0
+
+  : > "$state_file"
+
+  common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || fail_agent "Current directory is not inside a Git repository"
+  repo_root="${common_dir%/.git}"
+  [ -d "$repo_root/.git" ] || fail_agent "Unable to locate the main Git checkout"
+
+  base_branch="${CMUX_AGENT_TASK_BASE:-$(git -C "$repo_root" symbolic-ref --quiet --short HEAD)}" || fail_agent "Main checkout is in detached HEAD state"
+  worktrees_dir="${CMUX_AGENT_TASK_WORKTREES_DIR:-$(dirname "$repo_root")/.worktrees}"
+  metadata_helper="$(dirname "$0")/agent-task-metadata"
+
+  if ! task_input="$(prompt_task_input)"; then
+    cancel_workspace
+  fi
+  [ -n "$task_input" ] || cancel_workspace
+
+  if [ -n "${CMUX_AGENT_TASK_METADATA_JSON:-}" ]; then
+    metadata_json="$CMUX_AGENT_TASK_METADATA_JSON"
+  else
+    [ -x "$metadata_helper" ] || fail_agent "Metadata helper is unavailable: $metadata_helper"
+    if ! metadata_json="$("$metadata_helper" "$task_input")"; then
+      fail_agent "Unable to resolve Jira task metadata"
+    fi
+  fi
+
+  branch_type="$(jq -er '.branchType' <<<"$metadata_json" 2>/dev/null)" || fail_agent "Metadata has no branch type"
+  slug="$(jq -er '.slug' <<<"$metadata_json" 2>/dev/null)" || fail_agent "Metadata has no slug"
+  workspace_name="$(jq -er '.workspaceName' <<<"$metadata_json" 2>/dev/null)" || fail_agent "Metadata has no workspace name"
+  [[ "$branch_type" =~ ^(feat|fix|chore)$ ]] || fail_agent "Unsupported branch type: $branch_type"
+  [[ "$slug" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail_agent "Task slug may contain only letters, numbers, dots, underscores, and hyphens"
+  [ -n "$workspace_name" ] || fail_agent "Workspace name is empty"
+  branch="$branch_type/$slug"
+  worktree_dir="$worktrees_dir/$slug"
+
+  if git -C "$repo_root" show-ref --verify --quiet "refs/heads/$branch"; then
+    branch_exists=1
+  fi
+  if [ -e "$worktree_dir" ]; then
+    directory_exists=1
+  fi
+
+  if [ "$branch_exists" = "1" ] && [ "$directory_exists" = "1" ]; then
+    existing_root="$(git -C "$worktree_dir" rev-parse --show-toplevel 2>/dev/null || true)"
+    existing_branch="$(git -C "$worktree_dir" branch --show-current 2>/dev/null || true)"
+    expected_root="$(cd "$worktree_dir" 2>/dev/null && pwd -P || true)"
+
+    if [ -z "$existing_root" ] || [ "$existing_root" != "$expected_root" ] || [ "$existing_branch" != "$branch" ]; then
+      fail_agent "Existing directory does not match branch $branch: $worktree_dir"
+    fi
+
+    if ! confirm_open_existing "$branch" "$worktree_dir"; then
+      cancel_workspace
+    fi
+    printf '\nOpening existing worktree\n  branch: %s\n  path:   %s\n\n' "$branch" "$worktree_dir"
+  elif [ "$branch_exists" = "1" ]; then
+    fail_agent "Branch already exists without the expected worktree: $branch"
+  elif [ "$directory_exists" = "1" ]; then
+    fail_agent "Worktree directory already exists without the expected branch: $worktree_dir"
+  else
+    mkdir -p "$worktrees_dir"
+    if ! add_output="$(git -C "$repo_root" worktree add -b "$branch" "$worktree_dir" "$base_branch" 2>&1)"; then
+      fail_agent "$add_output"
+    fi
+
+    printf '\nCreated worktree\n  branch: %s\n  path:   %s\n  base:   %s\n\n' "$branch" "$worktree_dir" "$base_branch"
+  fi
+
+  launcher_path="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  layout_json="$(create_workspace_layout "$launcher_path")"
+  if ! cmux new-workspace \
+    --name "$workspace_name" \
+    --cwd "$worktree_dir" \
+    --layout "$layout_json" \
+    --focus true; then
+    fail_agent "Unable to create the cmux workspace"
+  fi
+
+  publish_state READY "$worktree_dir"
+  cmux close-workspace --workspace "$workspace_id" >/dev/null 2>&1 || true
+}
+
+start_claude() {
+  local current_dir
+  current_dir="$(pwd -P)"
+
+  if [ "${CMUX_AGENT_TASK_NO_EXEC:-0}" = "1" ]; then
+    printf 'AGENT_CWD=%s\nAGENT=claude\n' "$current_dir"
+    return
+  fi
+
+  exec claude --dangerously-skip-permissions
+}
+
+show_project_commands() {
+  local worktree_dir="$1"
+
+  printf '\nRun — %s\n' "$worktree_dir"
+  if [ -f package.json ]; then
+    printf '\npackage.json scripts:\n'
+    if command -v node >/dev/null 2>&1; then
+      node -e 'const p=require("./package.json"); for (const [name, command] of Object.entries(p.scripts || {})) console.log(`  ${name.padEnd(24)} ${command}`)'
+    else
+      npm run 2>/dev/null || true
+    fi
+  fi
+
+  if [ -f Makefile ] || [ -f makefile ]; then
+    printf '\nMake targets:\n'
+    awk -F: '/^[A-Za-z0-9_.-]+:([^=]|$)/ { print "  " $1 }' Makefile 2>/dev/null | sort -u | sed -n '1,30p'
+  fi
+
+  if { [ -f justfile ] || [ -f Justfile ]; } && command -v just >/dev/null 2>&1; then
+    printf '\nJust recipes:\n'
+    just --list 2>/dev/null || true
+  fi
+
+  printf '\nReady. Run a command above.\n\n'
+}
+
+start_run_current() {
+  local current_dir
+  current_dir="$(pwd -P)"
+
+  if [ "${CMUX_AGENT_TASK_NO_EXEC:-0}" = "1" ]; then
+    printf 'RUN_CWD=%s\n' "$current_dir"
+    return
+  fi
+
+  show_project_commands "$current_dir"
+  exec "${SHELL:-/bin/zsh}" -l
+}
+
+start_git_current() {
+  local current_dir
+  current_dir="$(pwd -P)"
+
+  if [ "${CMUX_AGENT_TASK_NO_EXEC:-0}" = "1" ]; then
+    printf 'GIT_CWD=%s\n' "$current_dir"
+    return
+  fi
+
+  if command -v lazygit >/dev/null 2>&1; then
+    exec lazygit
+  fi
+
+  git status --short --branch
+  printf '\nlazygit is unavailable; opened a shell instead.\n'
+  exec "${SHELL:-/bin/zsh}" -l
+}
+
+case "$mode" in
+  bootstrap) start_bootstrap ;;
+  claude) start_claude ;;
+  run-current) start_run_current ;;
+  git-current) start_git_current ;;
+  *)
+    printf 'Usage: %s bootstrap|claude|run-current|git-current\n' "$0" >&2
+    exit 2
+    ;;
+esac

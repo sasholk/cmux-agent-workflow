@@ -1,0 +1,12 @@
+{
+  "app": {
+    "appearance": "dark"
+  },
+  "sidebarAppearance": {
+    "matchTerminalBackground": true,
+    "tintColor": "#D97757",
+    "lightModeTintColor": "#D97757",
+    "darkModeTintColor": "#D97757",
+    "tintOpacity": 0.06
+  }
+}
